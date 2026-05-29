@@ -9,6 +9,8 @@ BACKUP=1
 BACKUP_DIR=""
 VERBOSE=0
 QUIET=0
+SELF_TEST=0
+FILTER=0
 RUN_ID=$(date +%Y%m%d-%H%M%S)
 
 declare -a EXTRA_HOMES=()
@@ -41,6 +43,8 @@ Options:
   --file FILE             Process only this file. May be repeated.
   --verbose               Print unchanged files too.
   --quiet                 Suppress normal output. Warnings still go to stderr.
+  --filter                Redact stdin to stdout and exit.
+  --self-test             Run built-in redaction tests and exit.
   -h, --help              Show this help.
 
 Run without --apply first. Close interactive shells before applying, because
@@ -118,6 +122,13 @@ while [[ $# -gt 0 ]]; do
       QUIET=1
       VERBOSE=0
       ;;
+    --filter)
+      FILTER=1
+      QUIET=1
+      ;;
+    --self-test)
+      SELF_TEST=1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -133,7 +144,7 @@ command -v perl >/dev/null 2>&1 || die "perl is required"
 command -v cmp >/dev/null 2>&1 || die "cmp is required"
 command -v mktemp >/dev/null 2>&1 || die "mktemp is required"
 
-if [[ ${#ONLY_FILES[@]} -eq 0 && ${EUID:-$(id -u)} -ne 0 ]]; then
+if [[ $SELF_TEST -eq 0 && $FILTER -eq 0 && ${#ONLY_FILES[@]} -eq 0 && ${EUID:-$(id -u)} -ne 0 ]]; then
   warn "run as root to read and rewrite every user's history, including /root"
 fi
 
@@ -180,8 +191,9 @@ sub redact_possible_raw_keys {
   my $writer_context =
     $line =~ /(?:^|[ \t;|&])(?:echo|printf|tee|cat|base64)\b/i ||
     $line =~ /(?:^|[ \t;|&])(?:openssl[ \t]+rand|age-keygen|wg[ \t]+genkey)\b/i;
+  my $sensitive_target = qr/(?:\b(?:key|secret|token|cred|creds|credential|credentials|passwd|password|passphrase|pem|p12|pfx|jks|keystore|kubeconfig|id_rsa|id_dsa|id_ecdsa|id_ed25519|authorized_keys|known_hosts|client_secret|service_account)\b|\.(?:pub|key|token|secret|cred|creds|pem|crt|cer|csr|p12|pfx|jks|keystore|env|envrc|npmrc|netrc|dockercfg|kubeconfig)\b|(?:^|[\/ \t])(?:\.aws\/credentials|\.kube\/config|\.docker\/config\.json|credentials\.json|service-account\.json)\b)/i;
   my $keyish_redirect =
-    $line =~ /(?:^|[ \t])(?:>|>>|tee(?:[ \t]+-a)?[ \t]+)[^;&|\r\n]*(?:key|secret|token|cred|credential|passwd|password|passphrase|pem|p12|pfx|jks|keystore|env)\b/i;
+    $line =~ /(?:^|[ \t])(?:>|>>|tee(?:[ \t]+-a)?[ \t]+)[^;&|\r\n]*$sensitive_target/i;
 
   return $line unless $writer_context || $keyish_redirect;
 
@@ -345,6 +357,67 @@ redact_stream() {
   PLACEHOLDER_VALUE=$PLACEHOLDER perl "$PERL_REDACTOR"
 }
 
+run_self_test() {
+  local failures=0
+  local got
+
+  check_case() {
+    local name=$1
+    local input=$2
+    local expected=$3
+
+    got=$(printf '%s' "$input" | redact_stream)
+    if [[ "$got" == "$expected" ]]; then
+      log "ok: $name"
+    else
+      failures=$((failures + 1))
+      printf 'not ok: %s\nexpected: %s\nactual:   %s\n' "$name" "$expected" "$got" >&2
+    fi
+  }
+
+  check_case \
+    "zsh extended history echo 16-byte hex key" \
+    ': 1717000000:0;echo "dc61894f784be73191d036c3582ce680" > test.key' \
+    ': 1717000000:0;echo "<SENSITIVE>" > test.key'
+
+  check_case \
+    "plain echo 32-byte hex key" \
+    'echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef > secret.key' \
+    'echo <SENSITIVE> > secret.key'
+
+  check_case \
+    "echo 16-byte hex key to ssh public key file" \
+    'echo "dc61894f784be73191d036c3582ce680" > id_ed25519.pub' \
+    'echo "<SENSITIVE>" > id_ed25519.pub'
+
+  check_case \
+    "echo 16-byte hex key to pem file" \
+    'echo dc61894f784be73191d036c3582ce680 > cert.pem' \
+    'echo <SENSITIVE> > cert.pem'
+
+  check_case \
+    "echo 16-byte hex key to token file" \
+    'echo dc61894f784be73191d036c3582ce680 > .token' \
+    'echo <SENSITIVE> > .token'
+
+  check_case \
+    "quoted base64 key" \
+    "printf %s 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' > token" \
+    "printf %s '<SENSITIVE>' > token"
+
+  check_case \
+    "named token assignment" \
+    'export API_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz1234567890' \
+    'export API_TOKEN=<SENSITIVE>'
+
+  if (( failures > 0 )); then
+    printf 'self-test failed: %d\n' "$failures" >&2
+    return 1
+  fi
+
+  log "self-test passed"
+}
+
 stat_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true
 }
@@ -433,6 +506,16 @@ process_file() {
     warn "failed to replace original file: $file"
   fi
 }
+
+if (( SELF_TEST == 1 )); then
+  run_self_test
+  exit $?
+fi
+
+if (( FILTER == 1 )); then
+  redact_stream
+  exit $?
+fi
 
 if (( DRY_RUN == 1 )); then
   log "mode: dry-run"
